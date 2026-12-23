@@ -34,6 +34,12 @@ def startup():
     init_db()
 
 
+# ---------------- REQUEST MODELS ----------------
+
+class AWBRequest(BaseModel):
+    awb: str
+
+
 class MessageRequest(BaseModel):
     message: str
 
@@ -45,6 +51,8 @@ class TakeoverRequest(BaseModel):
 class ReminderRequest(BaseModel):
     message: str = "Please confirm your delivery availability."
 
+
+# ---------------- HEALTH ----------------
 
 @app.get("/")
 def root():
@@ -59,16 +67,17 @@ def health():
     return {"status": "healthy"}
 
 
-# DASHBOARD
+# ---------------- DASHBOARD ----------------
+
 @app.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
-    shipments = db.query(Shipment).all()
 
+    shipments = db.query(Shipment).all()
     total = len(shipments)
 
     rescued = sum(
         1 for s in shipments
-        if s.rescued or str(s.outcome).lower() == "rescued"
+        if s.rescued or s.outcome == "rescued"
     )
 
     pending = sum(
@@ -101,7 +110,8 @@ def dashboard(db: Session = Depends(get_db)):
     }
 
 
-# SHIPMENTS
+# ---------------- SHIPMENTS ----------------
+
 @app.get("/api/shipments")
 def get_shipments(db: Session = Depends(get_db)):
     return (
@@ -113,6 +123,7 @@ def get_shipments(db: Session = Depends(get_db)):
 
 @app.get("/api/shipments/{awb}")
 def get_shipment(awb: str, db: Session = Depends(get_db)):
+
     shipment = db.query(Shipment).filter(
         Shipment.awb == awb
     ).first()
@@ -123,9 +134,11 @@ def get_shipment(awb: str, db: Session = Depends(get_db)):
     return shipment
 
 
-# AI PREDICTION
+# ---------------- AI PREDICTION ----------------
+
 @app.post("/api/ai/predict")
 def ai_predict(payload: dict, db: Session = Depends(get_db)):
+
     awb = payload.get("awb")
 
     shipment = None
@@ -142,14 +155,21 @@ def ai_predict(payload: dict, db: Session = Depends(get_db)):
 
     attempts = payload.get("attempts", 1)
 
-    if reason == "customer_unavailable":
-        recommendation = "Contact customer and confirm delivery availability."
-    elif reason == "address_issue":
-        recommendation = "Ask customer to share the correct delivery address."
-    elif reason == "delivery_rescheduled":
-        recommendation = "Confirm the preferred delivery date and time."
-    else:
-        recommendation = "Contact the customer to resolve the delivery issue."
+    recommendations = {
+        "customer_unavailable":
+            "Contact customer and confirm delivery availability.",
+
+        "address_issue":
+            "Ask customer to share the correct delivery address.",
+
+        "delivery_rescheduled":
+            "Confirm the preferred delivery date and time.",
+    }
+
+    recommendation = recommendations.get(
+        reason,
+        "Contact the customer to resolve the delivery issue."
+    )
 
     return {
         "awb": awb,
@@ -160,9 +180,11 @@ def ai_predict(payload: dict, db: Session = Depends(get_db)):
     }
 
 
-# LIST CONVERSATIONS
+# ---------------- CONVERSATIONS ----------------
+
 @app.get("/api/conversations")
 def get_conversations(db: Session = Depends(get_db)):
+
     return (
         db.query(Conversation)
         .order_by(desc(Conversation.created_at))
@@ -170,16 +192,93 @@ def get_conversations(db: Session = Depends(get_db)):
     )
 
 
-# CREATE CONVERSATION
-@app.post("/api/conversations")
-def create_conversation(
-    payload: dict,
+@app.get("/api/conversations/{conversation_id}")
+def get_conversation(
+    conversation_id: int,
     db: Session = Depends(get_db),
 ):
-    awb = payload.get("awb")
 
-    if not awb:
-        raise HTTPException(400, "AWB is required")
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
+
+    if not conversation:
+        raise HTTPException(404, "Conversation not found")
+
+    messages = (
+        db.query(Message)
+        .filter(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at)
+        .all()
+    )
+
+    return {
+        "conversation": conversation,
+        "messages": messages,
+    }
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def get_messages(
+    conversation_id: int,
+    db: Session = Depends(get_db),
+):
+
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
+
+    if not conversation:
+        raise HTTPException(404, "Conversation not found")
+
+    return (
+        db.query(Message)
+        .filter(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at)
+        .all()
+    )
+
+
+@app.post("/api/conversations/{conversation_id}/messages")
+def send_message(
+    conversation_id: int,
+    request: MessageRequest,
+    db: Session = Depends(get_db),
+):
+
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
+
+    if not conversation:
+        raise HTTPException(404, "Conversation not found")
+
+    user_message = Message(
+        conversation_id=conversation_id,
+        sender="customer",
+        text=request.message,
+        created_at=now(),
+    )
+
+    db.add(user_message)
+    db.commit()
+    db.refresh(user_message)
+
+    return {
+        "message": "Message sent successfully",
+        "data": user_message,
+    }
+
+
+# ---------------- START CONVERSATION ----------------
+
+@app.post("/api/conversations")
+def create_conversation(
+    payload: AWBRequest,
+    db: Session = Depends(get_db),
+):
+
+    awb = payload.awb.strip()
 
     shipment = db.query(Shipment).filter(
         Shipment.awb == awb
@@ -211,85 +310,28 @@ def create_conversation(
     return conversation
 
 
-# GET ONE CONVERSATION
-@app.get("/api/conversations/{conversation_id}")
-def get_conversation(
-    conversation_id: int,
+# AWB-based start endpoint
+@app.post("/api/conversations/{awb}/start")
+def start_conversation_by_awb(
+    awb: str,
     db: Session = Depends(get_db),
 ):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
 
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    messages = db.query(Message).filter(
-        Message.conversation_id == conversation_id
-    ).order_by(Message.created_at).all()
-
-    return {
-        "conversation": conversation,
-        "messages": messages,
-    }
-
-
-# GET MESSAGES
-@app.get("/api/conversations/{conversation_id}/messages")
-def get_messages(
-    conversation_id: int,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    return db.query(Message).filter(
-        Message.conversation_id == conversation_id
-    ).order_by(Message.created_at).all()
-
-
-# SEND MESSAGE
-@app.post("/api/conversations/{conversation_id}/messages")
-def send_message(
-    conversation_id: int,
-    request: MessageRequest,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    user_message = Message(
-        conversation_id=conversation_id,
-        sender="customer",
-        text=request.message,
-        created_at=now(),
+    return create_conversation(
+        AWBRequest(awb=awb),
+        db,
     )
 
-    db.add(user_message)
-    db.commit()
-    db.refresh(user_message)
 
-    return {
-        "message": "Message sent successfully",
-        "data": user_message,
-    }
+# ---------------- HUMAN TAKEOVER ----------------
 
-
-# HUMAN TAKEOVER
 @app.post("/api/conversations/{conversation_id}/takeover")
 def human_takeover(
     conversation_id: int,
     request: TakeoverRequest,
     db: Session = Depends(get_db),
 ):
+
     conversation = db.query(Conversation).filter(
         Conversation.id == conversation_id
     ).first()
@@ -323,13 +365,62 @@ def human_takeover(
     }
 
 
-# REMINDER
+# AWB-based takeover endpoint
+@app.post("/api/shipments/{awb}/takeover")
+def shipment_takeover(
+    awb: str,
+    request: TakeoverRequest,
+    db: Session = Depends(get_db),
+):
+
+    shipment = db.query(Shipment).filter(
+        Shipment.awb == awb
+    ).first()
+
+    if not shipment:
+        raise HTTPException(404, "Shipment not found")
+
+    conversation = db.query(Conversation).filter(
+        Conversation.shipment_awb == awb,
+        Conversation.active == True,
+    ).first()
+
+    if not conversation:
+        raise HTTPException(
+            404,
+            "Active conversation not found for this shipment"
+        )
+
+    conversation.state = "human"
+    shipment.human_takeover = True
+
+    db.add(
+        TimelineEvent(
+            shipment_awb=awb,
+            event_type="human_takeover",
+            description=request.reason,
+            created_at=now(),
+        )
+    )
+
+    db.commit()
+
+    return {
+        "message": "Human takeover activated",
+        "awb": awb,
+        "conversation_id": conversation.id,
+    }
+
+
+# ---------------- REMINDER ----------------
+
 @app.post("/api/shipments/{awb}/reminder")
 def send_reminder(
     awb: str,
     request: ReminderRequest,
     db: Session = Depends(get_db),
 ):
+
     shipment = db.query(Shipment).filter(
         Shipment.awb == awb
     ).first()
@@ -344,9 +435,24 @@ def send_reminder(
     }
 
 
-# DEMO SEED
+# ---------------- SYNC ----------------
+
+@app.post("/api/sync")
+def sync_data(db: Session = Depends(get_db)):
+
+    return {
+        "message": "Database sync check completed",
+        "shipments": db.query(Shipment).count(),
+        "conversations": db.query(Conversation).count(),
+        "status": "success",
+    }
+
+
+# ---------------- DEMO SEED ----------------
+
 @app.post("/api/demo/seed")
 def demo_seed(db: Session = Depends(get_db)):
+
     init_db()
 
     return {
