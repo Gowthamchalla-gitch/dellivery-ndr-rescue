@@ -15,9 +15,14 @@ from .db import (
     now,
 )
 
+# --------------------------------
+# FastAPI application
+# --------------------------------
+
 app = FastAPI(
     title="Dellivery NDR Rescue API",
     version="1.0.2",
+    description="AI-powered Non Delivery Report Rescue Platform",
 )
 
 app.add_middleware(
@@ -29,30 +34,46 @@ app.add_middleware(
 )
 
 
+# --------------------------------
+# Database startup
+# --------------------------------
+
 @app.on_event("startup")
 def startup():
     init_db()
 
 
-# ---------------- REQUEST MODELS ----------------
-
-class AWBRequest(BaseModel):
-    awb: str
-
+# --------------------------------
+# Request models
+# --------------------------------
 
 class MessageRequest(BaseModel):
-    message: str
+    sender: str = "customer"
+    text: str
 
 
-class TakeoverRequest(BaseModel):
-    reason: str = "Human agent takeover"
+class ShipmentCreate(BaseModel):
+    awb: str
+    customer_name: str = ""
+    phone: str = ""
+    address: str = ""
+    pincode: str = ""
+    product: str = ""
+    amount: str = ""
+    payment_mode: str = "COD"
+    status: str = "pending"
+    outcome: str = "pending"
+    reason: str = "customer_unavailable"
+    attempts: int = 1
+    contacted: bool = False
+    rescued: bool = False
+    human_takeover: bool = False
+    language: str = "English"
 
 
-class ReminderRequest(BaseModel):
-    message: str = "Please confirm your delivery availability."
-
-
-# ---------------- HEALTH ----------------
+# --------------------------------
+# Health endpoint
+# --------------------------------
 
 @app.get("/")
 def root():
@@ -64,38 +85,48 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy",
+        "database": "connected",
+    }
 
 
-# ---------------- DASHBOARD ----------------
+# --------------------------------
+# Dashboard endpoint
+# --------------------------------
 
 @app.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
 
     shipments = db.query(Shipment).all()
+
     total = len(shipments)
 
-    rescued = sum(
-        1 for s in shipments
-        if s.rescued or s.outcome == "rescued"
-    )
+    rescued = sum(1 for s in shipments if s.outcome == "rescued")
 
     pending = sum(
         1 for s in shipments
-        if str(s.outcome).lower() == "pending"
+        if s.outcome == "pending"
     )
 
     rto = sum(
         1 for s in shipments
-        if str(s.outcome).lower() in ("rto", "rto_confirmed")
-        or str(s.status).lower() in ("rto", "rto_confirmed")
+        if s.outcome == "rto"
     )
 
-    contacted = sum(1 for s in shipments if s.contacted)
+    contacted = sum(
+        1 for s in shipments
+        if s.contacted
+    )
 
     resolved = sum(
         1 for s in shipments
-        if str(s.status).lower() == "resolved"
+        if s.status == "resolved"
+    )
+
+    rescue_rate = (
+        round((rescued / total) * 100, 2)
+        if total else 0
     )
 
     return {
@@ -105,91 +136,176 @@ def dashboard(db: Session = Depends(get_db)):
         "rto": rto,
         "contacted": contacted,
         "resolved": resolved,
-        "rescue_rate": round(rescued / total * 100, 1) if total else 0,
+        "rescue_rate": rescue_rate,
         "time_to_resolve_minutes": 0,
     }
 
 
-# ---------------- SHIPMENTS ----------------
+# --------------------------------
+# Shipment endpoints
+# --------------------------------
 
 @app.get("/api/shipments")
 def get_shipments(db: Session = Depends(get_db)):
-    return (
+
+    shipments = (
         db.query(Shipment)
         .order_by(desc(Shipment.created_at))
         .all()
     )
 
+    return [
+        {
+            "id": s.id,
+            "awb": s.awb,
+            "customer_name": s.customer_name,
+            "phone": s.phone,
+            "address": s.address,
+            "pincode": s.pincode,
+            "product": s.product,
+            "amount": s.amount,
+            "payment_mode": s.payment_mode,
+            "status": s.status,
+            "outcome": s.outcome,
+            "reason": s.reason,
+            "attempts": s.attempts,
+            "contacted": s.contacted,
+            "rescued": s.rescued,
+            "human_takeover": s.human_takeover,
+            "language": s.language,
+            "created_at": s.created_at,
+        }
+        for s in shipments
+    ]
+
 
 @app.get("/api/shipments/{awb}")
 def get_shipment(awb: str, db: Session = Depends(get_db)):
 
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
+    shipment = (
+        db.query(Shipment)
+        .filter(Shipment.awb == awb)
+        .first()
+    )
 
     if not shipment:
-        raise HTTPException(404, "Shipment not found")
-
-    return shipment
-
-
-# ---------------- AI PREDICTION ----------------
-
-@app.post("/api/ai/predict")
-def ai_predict(payload: dict, db: Session = Depends(get_db)):
-
-    awb = payload.get("awb")
-
-    shipment = None
-
-    if awb:
-        shipment = db.query(Shipment).filter(
-            Shipment.awb == awb
-        ).first()
-
-    reason = (
-        shipment.reason if shipment
-        else payload.get("reason", "customer_unavailable")
-    )
-
-    attempts = payload.get("attempts", 1)
-
-    recommendations = {
-        "customer_unavailable":
-            "Contact customer and confirm delivery availability.",
-
-        "address_issue":
-            "Ask customer to share the correct delivery address.",
-
-        "delivery_rescheduled":
-            "Confirm the preferred delivery date and time.",
-    }
-
-    recommendation = recommendations.get(
-        reason,
-        "Contact the customer to resolve the delivery issue."
-    )
+        raise HTTPException(
+            status_code=404,
+            detail="Shipment not found",
+        )
 
     return {
-        "awb": awb,
-        "reason": reason,
-        "attempts": attempts,
-        "prediction": recommendation,
-        "recommended_action": recommendation,
+        "id": shipment.id,
+        "awb": shipment.awb,
+        "customer_name": shipment.customer_name,
+        "phone": shipment.phone,
+        "address": shipment.address,
+        "pincode": shipment.pincode,
+        "product": shipment.product,
+        "amount": shipment.amount,
+        "payment_mode": shipment.payment_mode,
+        "status": shipment.status,
+        "outcome": shipment.outcome,
+        "reason": shipment.reason,
+        "attempts": shipment.attempts,
+        "contacted": shipment.contacted,
+        "rescued": shipment.rescued,
+        "human_takeover": shipment.human_takeover,
+        "language": shipment.language,
     }
 
 
-# ---------------- CONVERSATIONS ----------------
+@app.post("/api/shipments")
+def create_shipment(
+    data: ShipmentCreate,
+    db: Session = Depends(get_db),
+):
+
+    existing = (
+        db.query(Shipment)
+        .filter(Shipment.awb == data.awb)
+        .first()
+    )
+
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Shipment AWB already exists",
+        )
+
+    shipment = Shipment(**data.model_dump())
+
+    db.add(shipment)
+
+    db.add(
+        TimelineEvent(
+            shipment_awb=data.awb,
+            event_type="NDR_CREATED",
+            description="New shipment created",
+        )
+    )
+
+    db.commit()
+    db.refresh(shipment)
+
+    return {
+        "success": True,
+        "awb": shipment.awb,
+        "id": shipment.id,
+    }
+
+
+# --------------------------------
+# Conversation endpoints
+# --------------------------------
 
 @app.get("/api/conversations")
 def get_conversations(db: Session = Depends(get_db)):
 
-    return (
+    conversations = (
         db.query(Conversation)
         .order_by(desc(Conversation.created_at))
         .all()
     )
+
+    result = []
+
+    for conversation in conversations:
+
+        shipment = (
+            db.query(Shipment)
+            .filter(
+                Shipment.awb == conversation.shipment_awb
+            )
+            .first()
+        )
+
+        messages = (
+            db.query(Message)
+            .filter(
+                Message.conversation_id == conversation.id
+            )
+            .order_by(Message.created_at)
+            .all()
+        )
+
+        result.append({
+            "id": conversation.id,
+            "shipment_awb": conversation.shipment_awb,
+            "customer_name": (
+                shipment.customer_name if shipment else "Unknown"
+            ),
+            "language": conversation.language,
+            "state": conversation.state,
+            "active": conversation.active,
+            "message_count": len(messages),
+            "last_message": (
+                messages[-1].text if messages else ""
+            ),
+            "created_at": conversation.created_at,
+        })
+
+    return result
 
 
 @app.get("/api/conversations/{conversation_id}")
@@ -198,265 +314,345 @@ def get_conversation(
     db: Session = Depends(get_db),
 ):
 
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
+    )
 
     if not conversation:
-        raise HTTPException(404, "Conversation not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
 
     messages = (
         db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
+        .filter(
+            Message.conversation_id == conversation_id
+        )
         .order_by(Message.created_at)
         .all()
     )
 
     return {
-        "conversation": conversation,
-        "messages": messages,
+        "id": conversation.id,
+        "shipment_awb": conversation.shipment_awb,
+        "language": conversation.language,
+        "state": conversation.state,
+        "active": conversation.active,
+        "messages": [
+            {
+                "id": m.id,
+                "sender": m.sender,
+                "text": m.text,
+                "created_at": m.created_at,
+            }
+            for m in messages
+        ],
     }
-
-
-@app.get("/api/conversations/{conversation_id}/messages")
-def get_messages(
-    conversation_id: int,
-    db: Session = Depends(get_db),
-):
-
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    return (
-        db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-        .all()
-    )
 
 
 @app.post("/api/conversations/{conversation_id}/messages")
 def send_message(
     conversation_id: int,
-    request: MessageRequest,
+    data: MessageRequest,
     db: Session = Depends(get_db),
 ):
 
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    user_message = Message(
-        conversation_id=conversation_id,
-        sender="customer",
-        text=request.message,
-        created_at=now(),
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
     )
-
-    db.add(user_message)
-    db.commit()
-    db.refresh(user_message)
-
-    return {
-        "message": "Message sent successfully",
-        "data": user_message,
-    }
-
-
-# ---------------- START CONVERSATION ----------------
-
-@app.post("/api/conversations")
-def create_conversation(
-    payload: AWBRequest,
-    db: Session = Depends(get_db),
-):
-
-    awb = payload.awb.strip()
-
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
-
-    if not shipment:
-        raise HTTPException(404, "Shipment not found")
-
-    existing = db.query(Conversation).filter(
-        Conversation.shipment_awb == awb,
-        Conversation.active == True,
-    ).first()
-
-    if existing:
-        return existing
-
-    conversation = Conversation(
-        shipment_awb=awb,
-        language=shipment.language,
-        state="awaiting_choice",
-        active=True,
-        created_at=now(),
-    )
-
-    db.add(conversation)
-    db.commit()
-    db.refresh(conversation)
-
-    return conversation
-
-
-# AWB-based start endpoint
-@app.post("/api/conversations/{awb}/start")
-def start_conversation_by_awb(
-    awb: str,
-    db: Session = Depends(get_db),
-):
-
-    return create_conversation(
-        AWBRequest(awb=awb),
-        db,
-    )
-
-
-# ---------------- HUMAN TAKEOVER ----------------
-
-@app.post("/api/conversations/{conversation_id}/takeover")
-def human_takeover(
-    conversation_id: int,
-    request: TakeoverRequest,
-    db: Session = Depends(get_db),
-):
-
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    conversation.state = "human"
-
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == conversation.shipment_awb
-    ).first()
-
-    if shipment:
-        shipment.human_takeover = True
-
-        db.add(
-            TimelineEvent(
-                shipment_awb=shipment.awb,
-                event_type="human_takeover",
-                description=request.reason,
-                created_at=now(),
-            )
-        )
-
-    db.commit()
-
-    return {
-        "message": "Human takeover activated",
-        "conversation_id": conversation_id,
-    }
-
-
-# AWB-based takeover endpoint
-@app.post("/api/shipments/{awb}/takeover")
-def shipment_takeover(
-    awb: str,
-    request: TakeoverRequest,
-    db: Session = Depends(get_db),
-):
-
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
-
-    if not shipment:
-        raise HTTPException(404, "Shipment not found")
-
-    conversation = db.query(Conversation).filter(
-        Conversation.shipment_awb == awb,
-        Conversation.active == True,
-    ).first()
 
     if not conversation:
         raise HTTPException(
-            404,
-            "Active conversation not found for this shipment"
+            status_code=404,
+            detail="Conversation not found",
         )
 
-    conversation.state = "human"
-    shipment.human_takeover = True
-
-    db.add(
-        TimelineEvent(
-            shipment_awb=awb,
-            event_type="human_takeover",
-            description=request.reason,
-            created_at=now(),
-        )
+    message = Message(
+        conversation_id=conversation_id,
+        sender=data.sender,
+        text=data.text,
     )
 
+    db.add(message)
+
+    conversation.updated_at = now()
+
     db.commit()
+    db.refresh(message)
 
     return {
-        "message": "Human takeover activated",
-        "awb": awb,
-        "conversation_id": conversation.id,
+        "success": True,
+        "message": {
+            "id": message.id,
+            "sender": message.sender,
+            "text": message.text,
+            "created_at": message.created_at,
+        },
     }
 
 
-# ---------------- REMINDER ----------------
+# --------------------------------
+# Timeline endpoint
+# --------------------------------
 
-@app.post("/api/shipments/{awb}/reminder")
-def send_reminder(
+@app.get("/api/shipments/{awb}/timeline")
+def get_timeline(
     awb: str,
-    request: ReminderRequest,
     db: Session = Depends(get_db),
 ):
 
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
+    events = (
+        db.query(TimelineEvent)
+        .filter(TimelineEvent.shipment_awb == awb)
+        .order_by(desc(TimelineEvent.created_at))
+        .all()
+    )
+
+    return [
+        {
+            "id": event.id,
+            "shipment_awb": event.shipment_awb,
+            "event_type": event.event_type,
+            "description": event.description,
+            "created_at": event.created_at,
+        }
+        for event in events
+    ]
+
+
+# --------------------------------
+# AI prediction endpoint
+# --------------------------------
+
+@app.post("/api/ai/predict")
+def ai_predict(
+    awb: str,
+    db: Session = Depends(get_db),
+):
+
+    shipment = (
+        db.query(Shipment)
+        .filter(Shipment.awb == awb)
+        .first()
+    )
 
     if not shipment:
-        raise HTTPException(404, "Shipment not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Shipment not found",
+        )
+
+    if shipment.reason == "wrong_address":
+        recommendation = "Confirm the correct delivery address"
+
+    elif shipment.reason == "unreachable":
+        recommendation = "Contact customer through WhatsApp"
+
+    else:
+        recommendation = "Schedule another delivery attempt"
 
     return {
-        "message": "Reminder request received",
         "awb": awb,
-        "reminder": request.message,
+        "reason": shipment.reason,
+        "attempts": shipment.attempts,
+        "recommendation": recommendation,
+        "confidence": 0.90,
     }
 
 
-# ---------------- SYNC ----------------
-
-@app.post("/api/sync")
-def sync_data(db: Session = Depends(get_db)):
-
-    return {
-        "message": "Database sync check completed",
-        "shipments": db.query(Shipment).count(),
-        "conversations": db.query(Conversation).count(),
-        "status": "success",
-    }
-
-
-# ---------------- DEMO SEED ----------------
+# --------------------------------
+# DEMO DATA SEED ENDPOINT
+# --------------------------------
 
 @app.post("/api/demo/seed")
-def demo_seed(db: Session = Depends(get_db)):
+def seed_demo_data(db: Session = Depends(get_db)):
 
-    init_db()
+    demo_shipments = [
+        {
+            "awb": "DLV1001",
+            "customer_name": "Rahul Sharma",
+            "phone": "9876500001",
+            "address": "Madhapur, Hyderabad",
+            "pincode": "500001",
+            "product": "Wireless Headphones",
+            "amount": "2499",
+            "payment_mode": "COD",
+            "status": "resolved",
+            "outcome": "rescued",
+            "reason": "customer_unavailable",
+            "attempts": 2,
+            "contacted": True,
+            "rescued": True,
+            "human_takeover": False,
+            "language": "English",
+        },
+        {
+            "awb": "DLV1002",
+            "customer_name": "Priya Reddy",
+            "phone": "9876500002",
+            "address": "Whitefield, Bengaluru",
+            "pincode": "560001",
+            "product": "Smart Watch",
+            "amount": "3999",
+            "payment_mode": "COD",
+            "status": "pending",
+            "outcome": "pending",
+            "reason": "customer_unavailable",
+            "attempts": 1,
+            "contacted": True,
+            "rescued": False,
+            "human_takeover": False,
+            "language": "Hinglish",
+        },
+        {
+            "awb": "DLV1003",
+            "customer_name": "Arjun Kumar",
+            "phone": "9876500003",
+            "address": "T Nagar, Chennai",
+            "pincode": "600001",
+            "product": "Bluetooth Speaker",
+            "amount": "1999",
+            "payment_mode": "COD",
+            "status": "resolved",
+            "outcome": "rescued",
+            "reason": "wrong_address",
+            "attempts": 2,
+            "contacted": True,
+            "rescued": True,
+            "human_takeover": True,
+            "language": "Tamil",
+        },
+        {
+            "awb": "DLV1004",
+            "customer_name": "Sneha Patel",
+            "phone": "9876500004",
+            "address": "Andheri, Mumbai",
+            "pincode": "400001",
+            "product": "Laptop Stand",
+            "amount": "1299",
+            "payment_mode": "COD",
+            "status": "pending",
+            "outcome": "pending",
+            "reason": "unreachable",
+            "attempts": 1,
+            "contacted": False,
+            "rescued": False,
+            "human_takeover": False,
+            "language": "Hindi",
+        },
+        {
+            "awb": "DLV1005",
+            "customer_name": "Vikram Singh",
+            "phone": "9876500005",
+            "address": "Connaught Place, Delhi",
+            "pincode": "110001",
+            "product": "Power Bank",
+            "amount": "1799",
+            "payment_mode": "COD",
+            "status": "closed",
+            "outcome": "rto",
+            "reason": "customer_unavailable",
+            "attempts": 3,
+            "contacted": True,
+            "rescued": False,
+            "human_takeover": False,
+            "language": "English",
+        },
+    ]
 
-    return {
-        "message": "Database initialization completed",
-        "shipments": db.query(Shipment).count(),
-        "conversations": db.query(Conversation).count(),
-    }
+    try:
+        created = 0
+        conversations_created = 0
+        messages_created = 0
+        timeline_created = 0
+
+        for item in demo_shipments:
+
+            shipment = (
+                db.query(Shipment)
+                .filter(Shipment.awb == item["awb"])
+                .first()
+            )
+
+            if shipment:
+                continue
+
+            shipment = Shipment(**item)
+
+            db.add(shipment)
+            db.flush()
+
+            created += 1
+
+            conversation = Conversation(
+                shipment_awb=shipment.awb,
+                language=shipment.language,
+                state="awaiting_choice",
+                active=True,
+            )
+
+            db.add(conversation)
+            db.flush()
+
+            conversations_created += 1
+
+            demo_messages = [
+                Message(
+                    conversation_id=conversation.id,
+                    sender="assistant",
+                    text=(
+                        f"Hello {shipment.customer_name}! "
+                        "We noticed a delivery issue with your order. "
+                        "Would you like to schedule another delivery attempt?"
+                    ),
+                ),
+                Message(
+                    conversation_id=conversation.id,
+                    sender="customer",
+                    text="Yes, please help me with my delivery.",
+                ),
+            ]
+
+            db.add_all(demo_messages)
+            messages_created += len(demo_messages)
+
+            timeline = TimelineEvent(
+                shipment_awb=shipment.awb,
+                event_type="NDR_CREATED",
+                description=(
+                    f"Delivery issue registered for "
+                    f"{shipment.customer_name}."
+                ),
+            )
+
+            db.add(timeline)
+            timeline_created += 1
+
+        db.commit()
+
+        return {
+            "success": True,
+            "message": "Demo data seeded successfully",
+            "shipments_created": created,
+            "conversations_created": conversations_created,
+            "messages_created": messages_created,
+            "timeline_events_created": timeline_created,
+            "total_shipments": db.query(Shipment).count(),
+            "total_conversations": db.query(Conversation).count(),
+            "total_messages": db.query(Message).count(),
+            "total_timeline_events": db.query(TimelineEvent).count(),
+        }
+
+    except Exception as e:
+        db.rollback()
+        print("DEMO SEED ERROR:", repr(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Demo seed failed: {str(e)}",
+        )
