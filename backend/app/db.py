@@ -1,366 +1,203 @@
 
-from fastapi import FastAPI, Depends, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
-from sqlalchemy import desc
-from .db import (
-    init_db,
-    get_db,
-    Shipment,
-    Conversation,
-    Message,
-    TimelineEvent,
-    now,
+import os
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    create_engine,
+    Column,
+    Integer,
+    String,
+    Boolean,
+    DateTime,
+    Text,
+    ForeignKey,
+)
+from sqlalchemy.orm import (
+    declarative_base,
+    sessionmaker,
+    relationship,
 )
 
-app = FastAPI(
-    title="Dellivery NDR Rescue API",
-    version="1.0.1",
+# --------------------------------
+# Database configuration
+# --------------------------------
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./dellivery.db")
+
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace(
+        "postgres://",
+        "postgresql+psycopg2://",
+        1,
+    )
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace(
+        "postgresql://",
+        "postgresql+psycopg2://",
+        1,
+    )
+
+connect_args = (
+    {"check_same_thread": False}
+    if DATABASE_URL.startswith("sqlite")
+    else {}
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=connect_args,
+    pool_pre_ping=True,
 )
 
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine,
+)
 
-@app.on_event("startup")
-def startup():
-    init_db()
-
-
-class MessageRequest(BaseModel):
-    message: str
-
-
-class TakeoverRequest(BaseModel):
-    reason: str = "Human agent takeover"
+Base = declarative_base()
 
 
-class ReminderRequest(BaseModel):
-    message: str = "Please confirm your delivery availability."
+# --------------------------------
+# Date and time
+# --------------------------------
+
+def now():
+    return datetime.now(timezone.utc)
 
 
-@app.get("/")
-def root():
-    return {
-        "message": "Dellivery NDR Rescue API is running",
-        "status": "healthy",
-    }
+# --------------------------------
+# Shipment model
+# --------------------------------
 
+class Shipment(Base):
+    __tablename__ = "shipments"
 
-@app.get("/health")
-def health():
-    return {"status": "healthy"}
+    id = Column(Integer, primary_key=True, index=True)
+    awb = Column(String, unique=True, index=True, nullable=False)
+    customer_name = Column(String, default="")
+    phone = Column(String, default="")
+    address = Column(Text, default="")
+    pincode = Column(String, default="")
+    product = Column(String, default="")
+    amount = Column(String, default="")
+    payment_mode = Column(String, default="COD")
 
+    status = Column(String, default="pending")
+    outcome = Column(String, default="pending")
+    reason = Column(String, default="customer_unavailable")
 
-# Dashboard
-@app.get("/api/dashboard")
-def dashboard(db: Session = Depends(get_db)):
-    shipments = db.query(Shipment).all()
+    attempts = Column(Integer, default=1)
+    contacted = Column(Boolean, default=False)
+    rescued = Column(Boolean, default=False)
+    human_takeover = Column(Boolean, default=False)
 
-    total = len(shipments)
+    language = Column(String, default="English")
 
-    rescued = sum(
-        1 for s in shipments
-        if s.rescued or s.outcome == "rescued"
-    )
+    created_at = Column(DateTime(timezone=True), default=now)
+    updated_at = Column(DateTime(timezone=True), default=now)
 
-    pending = sum(
-        1 for s in shipments
-        if str(s.outcome).lower() == "pending"
-    )
-
-    rto = sum(
-        1 for s in shipments
-        if str(s.outcome).lower() in ("rto", "rto_confirmed")
-        or str(s.status).lower() in ("rto", "rto_confirmed")
-    )
-
-    contacted = sum(1 for s in shipments if s.contacted)
-
-    resolved = sum(
-        1 for s in shipments
-        if str(s.status).lower() == "resolved"
-    )
-
-    return {
-        "total_shipments": total,
-        "rescued": rescued,
-        "pending": pending,
-        "rto": rto,
-        "contacted": contacted,
-        "resolved": resolved,
-        "rescue_rate": round(rescued / total * 100, 1) if total else 0,
-        "time_to_resolve_minutes": 0,
-    }
-
-
-# Shipments
-@app.get("/api/shipments")
-def get_shipments(db: Session = Depends(get_db)):
-    return (
-        db.query(Shipment)
-        .order_by(desc(Shipment.created_at))
-        .all()
+    conversations = relationship(
+        "Conversation",
+        back_populates="shipment",
+        cascade="all, delete-orphan",
     )
 
 
-@app.get("/api/shipments/{awb}")
-def get_shipment(awb: str, db: Session = Depends(get_db)):
-    shipment = (
-        db.query(Shipment)
-        .filter(Shipment.awb == awb)
-        .first()
+# --------------------------------
+# Conversation model
+# --------------------------------
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    shipment_awb = Column(
+        String,
+        ForeignKey("shipments.awb"),
+        index=True,
     )
 
-    if not shipment:
-        raise HTTPException(404, "Shipment not found")
+    language = Column(String, default="English")
+    state = Column(String, default="awaiting_choice")
+    active = Column(Boolean, default=True)
 
-    return shipment
+    created_at = Column(DateTime(timezone=True), default=now)
+    updated_at = Column(DateTime(timezone=True), default=now)
 
-
-# AI prediction
-@app.post("/api/ai/predict")
-def ai_predict(payload: dict, db: Session = Depends(get_db)):
-    awb = payload.get("awb")
-
-    shipment = None
-
-    if awb:
-        shipment = (
-            db.query(Shipment)
-            .filter(Shipment.awb == awb)
-            .first()
-        )
-
-    reason = (
-        shipment.reason if shipment
-        else payload.get("reason", "customer_unavailable")
+    shipment = relationship(
+        "Shipment",
+        back_populates="conversations",
     )
 
-    attempts = payload.get("attempts", 1)
-
-    if reason == "customer_unavailable":
-        recommendation = "Contact customer and confirm delivery availability."
-    elif reason == "address_issue":
-        recommendation = "Ask customer to share the correct delivery address."
-    elif reason == "delivery_rescheduled":
-        recommendation = "Confirm the preferred delivery date and time."
-    else:
-        recommendation = "Contact the customer to resolve the delivery issue."
-
-    return {
-        "awb": awb,
-        "reason": reason,
-        "attempts": attempts,
-        "prediction": recommendation,
-        "recommended_action": recommendation,
-    }
-
-
-# Conversations list
-@app.get("/api/conversations")
-def get_conversations(db: Session = Depends(get_db)):
-    conversations = (
-        db.query(Conversation)
-        .order_by(desc(Conversation.created_at))
-        .all()
-    )
-
-    return conversations
-
-
-# Get one conversation
-@app.get("/api/conversations/{conversation_id}")
-def get_conversation(
-    conversation_id: int,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    messages = (
-        db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-        .all()
-    )
-
-    return {
-        "conversation": conversation,
-        "messages": messages,
-    }
-
-
-# Get messages
-@app.get("/api/conversations/{conversation_id}/messages")
-def get_messages(
-    conversation_id: int,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    return (
-        db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-        .all()
+    messages = relationship(
+        "Message",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
     )
 
 
-# Send message
-@app.post("/api/conversations/{conversation_id}/messages")
-def send_message(
-    conversation_id: int,
-    request: MessageRequest,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
+# --------------------------------
+# Message model
+# --------------------------------
 
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
+class Message(Base):
+    __tablename__ = "messages"
 
-    user_message = Message(
-        conversation_id=conversation_id,
-        sender="customer",
-        text=request.message,
-        created_at=now(),
+    id = Column(Integer, primary_key=True, index=True)
+
+    conversation_id = Column(
+        Integer,
+        ForeignKey("conversations.id"),
+        nullable=False,
+        index=True,
     )
 
-    db.add(user_message)
-    db.commit()
-    db.refresh(user_message)
+    sender = Column(String, default="customer")
+    text = Column(Text, nullable=False)
 
-    return {
-        "message": "Message sent successfully",
-        "data": user_message,
-    }
+    created_at = Column(DateTime(timezone=True), default=now)
 
-
-# Human takeover
-@app.post("/api/conversations/{conversation_id}/takeover")
-def human_takeover(
-    conversation_id: int,
-    request: TakeoverRequest,
-    db: Session = Depends(get_db),
-):
-    conversation = db.query(Conversation).filter(
-        Conversation.id == conversation_id
-    ).first()
-
-    if not conversation:
-        raise HTTPException(404, "Conversation not found")
-
-    conversation.state = "human"
-
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == conversation.shipment_awb
-    ).first()
-
-    if shipment:
-        shipment.human_takeover = True
-
-        event = TimelineEvent(
-            shipment_awb=shipment.awb,
-            event_type="human_takeover",
-            description=request.reason,
-            created_at=now(),
-        )
-        db.add(event)
-
-    db.commit()
-
-    return {
-        "message": "Human takeover activated",
-        "conversation_id": conversation_id,
-    }
-
-
-# Reminder
-@app.post("/api/shipments/{awb}/reminder")
-def send_reminder(
-    awb: str,
-    request: ReminderRequest,
-    db: Session = Depends(get_db),
-):
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
-
-    if not shipment:
-        raise HTTPException(404, "Shipment not found")
-
-    return {
-        "message": "Reminder request received",
-        "awb": awb,
-        "reminder": request.message,
-    }
-
-
-# Create conversation
-@app.post("/api/conversations")
-def create_conversation(
-    payload: dict,
-    db: Session = Depends(get_db),
-):
-    awb = payload.get("awb")
-
-    if not awb:
-        raise HTTPException(400, "AWB is required")
-
-    shipment = db.query(Shipment).filter(
-        Shipment.awb == awb
-    ).first()
-
-    if not shipment:
-        raise HTTPException(404, "Shipment not found")
-
-    existing = db.query(Conversation).filter(
-        Conversation.shipment_awb == awb,
-        Conversation.active == True,
-    ).first()
-
-    if existing:
-        return existing
-
-    conversation = Conversation(
-        shipment_awb=awb,
-        language=shipment.language,
-        state="awaiting_choice",
-        active=True,
-        created_at=now(),
+    conversation = relationship(
+        "Conversation",
+        back_populates="messages",
     )
 
-    db.add(conversation)
-    db.commit()
-    db.refresh(conversation)
 
-    return conversation
+# --------------------------------
+# Timeline event model
+# --------------------------------
+
+class TimelineEvent(Base):
+    __tablename__ = "timeline_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    shipment_awb = Column(String, index=True)
+
+    event_type = Column(String, default="update")
+    description = Column(Text, default="")
+
+    created_at = Column(DateTime(timezone=True), default=now)
 
 
-# Demo seed
-@app.post("/api/demo/seed")
-def demo_seed(db: Session = Depends(get_db)):
-    init_db()
+# --------------------------------
+# Database initialization
+# --------------------------------
 
-    return {
-        "message": "Database initialization completed",
-        "shipments": db.query(Shipment).count(),
-        "conversations": db.query(Conversation).count(),
-    }
+def init_db():
+    Base.metadata.create_all(bind=engine)
+
+
+# --------------------------------
+# Database session
+# --------------------------------
+
+def get_db():
+    db = SessionLocal()
+
+    try:
+        yield db
+    finally:
+        db.close()
