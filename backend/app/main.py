@@ -1,12 +1,10 @@
 
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
-from datetime import timedelta
 
-from .config import settings
 from .db import (
     init_db,
     get_db,
@@ -19,10 +17,9 @@ from .db import (
 
 app = FastAPI(
     title="Dellivery NDR Rescue API",
-    version="1.0.0",
+    version="1.0.2",
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -32,13 +29,11 @@ app.add_middleware(
 )
 
 
-# Startup
 @app.on_event("startup")
 def startup():
     init_db()
 
 
-# Request models
 class MessageRequest(BaseModel):
     message: str
 
@@ -51,7 +46,6 @@ class ReminderRequest(BaseModel):
     message: str = "Please confirm your delivery availability."
 
 
-# Health check
 @app.get("/")
 def root():
     return {
@@ -65,37 +59,34 @@ def health():
     return {"status": "healthy"}
 
 
-# Dashboard
+# DASHBOARD
 @app.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
-    all_s = db.query(Shipment).all()
+    shipments = db.query(Shipment).all()
 
-    total = len(all_s)
+    total = len(shipments)
 
     rescued = sum(
-        1 for s in all_s
-        if s.rescued or s.outcome == "rescued"
+        1 for s in shipments
+        if s.rescued or str(s.outcome).lower() == "rescued"
     )
 
     pending = sum(
-        1 for s in all_s
-        if s.outcome == "pending"
+        1 for s in shipments
+        if str(s.outcome).lower() == "pending"
     )
 
     rto = sum(
-        1 for s in all_s
-        if s.outcome in ("rto", "rto_confirmed")
-        or s.status in ("rto", "rto_confirmed")
+        1 for s in shipments
+        if str(s.outcome).lower() in ("rto", "rto_confirmed")
+        or str(s.status).lower() in ("rto", "rto_confirmed")
     )
 
-    contacted = sum(
-        1 for s in all_s
-        if s.contacted
-    )
+    contacted = sum(1 for s in shipments if s.contacted)
 
     resolved = sum(
-        1 for s in all_s
-        if s.status == "resolved"
+        1 for s in shipments
+        if str(s.status).lower() == "resolved"
     )
 
     return {
@@ -105,43 +96,34 @@ def dashboard(db: Session = Depends(get_db)):
         "rto": rto,
         "contacted": contacted,
         "resolved": resolved,
-        "rescue_rate": round(
-            rescued / total * 100, 1
-        ) if total else 0,
+        "rescue_rate": round(rescued / total * 100, 1) if total else 0,
         "time_to_resolve_minutes": 0,
     }
 
 
-# Shipments
+# SHIPMENTS
 @app.get("/api/shipments")
 def get_shipments(db: Session = Depends(get_db)):
-    shipments = (
+    return (
         db.query(Shipment)
         .order_by(desc(Shipment.created_at))
         .all()
     )
 
-    return shipments
-
 
 @app.get("/api/shipments/{awb}")
 def get_shipment(awb: str, db: Session = Depends(get_db)):
-    shipment = (
-        db.query(Shipment)
-        .filter(Shipment.awb == awb)
-        .first()
-    )
+    shipment = db.query(Shipment).filter(
+        Shipment.awb == awb
+    ).first()
 
     if not shipment:
-        raise HTTPException(
-            status_code=404,
-            detail="Shipment not found",
-        )
+        raise HTTPException(404, "Shipment not found")
 
     return shipment
 
 
-# AI prediction
+# AI PREDICTION
 @app.post("/api/ai/predict")
 def ai_predict(payload: dict, db: Session = Depends(get_db)):
     awb = payload.get("awb")
@@ -149,18 +131,16 @@ def ai_predict(payload: dict, db: Session = Depends(get_db)):
     shipment = None
 
     if awb:
-        shipment = (
-            db.query(Shipment)
-            .filter(Shipment.awb == awb)
-            .first()
-        )
+        shipment = db.query(Shipment).filter(
+            Shipment.awb == awb
+        ).first()
 
-    if not shipment:
-        reason = payload.get("reason", "customer_unavailable")
-        attempts = payload.get("attempts", 1)
-    else:
-        reason = shipment.ndr_reason
-        attempts = shipment.attempts or 1
+    reason = (
+        shipment.reason if shipment
+        else payload.get("reason", "customer_unavailable")
+    )
+
+    attempts = payload.get("attempts", 1)
 
     if reason == "customer_unavailable":
         recommendation = "Contact customer and confirm delivery availability."
@@ -180,41 +160,73 @@ def ai_predict(payload: dict, db: Session = Depends(get_db)):
     }
 
 
-# Conversations
+# LIST CONVERSATIONS
 @app.get("/api/conversations")
 def get_conversations(db: Session = Depends(get_db)):
-    conversations = (
+    return (
         db.query(Conversation)
         .order_by(desc(Conversation.created_at))
         .all()
     )
 
-    return conversations
+
+# CREATE CONVERSATION
+@app.post("/api/conversations")
+def create_conversation(
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    awb = payload.get("awb")
+
+    if not awb:
+        raise HTTPException(400, "AWB is required")
+
+    shipment = db.query(Shipment).filter(
+        Shipment.awb == awb
+    ).first()
+
+    if not shipment:
+        raise HTTPException(404, "Shipment not found")
+
+    existing = db.query(Conversation).filter(
+        Conversation.shipment_awb == awb,
+        Conversation.active == True,
+    ).first()
+
+    if existing:
+        return existing
+
+    conversation = Conversation(
+        shipment_awb=awb,
+        language=shipment.language,
+        state="awaiting_choice",
+        active=True,
+        created_at=now(),
+    )
+
+    db.add(conversation)
+    db.commit()
+    db.refresh(conversation)
+
+    return conversation
 
 
+# GET ONE CONVERSATION
 @app.get("/api/conversations/{conversation_id}")
 def get_conversation(
     conversation_id: int,
     db: Session = Depends(get_db),
 ):
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
-        .first()
-    )
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
 
     if not conversation:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found",
-        )
+        raise HTTPException(404, "Conversation not found")
 
-    messages = (
-        db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-        .all()
-    )
+    messages = db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).order_by(Message.created_at).all()
 
     return {
         "conversation": conversation,
@@ -222,57 +234,42 @@ def get_conversation(
     }
 
 
-# Conversation messages
+# GET MESSAGES
 @app.get("/api/conversations/{conversation_id}/messages")
 def get_messages(
     conversation_id: int,
     db: Session = Depends(get_db),
 ):
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
-        .first()
-    )
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
 
     if not conversation:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found",
-        )
+        raise HTTPException(404, "Conversation not found")
 
-    messages = (
-        db.query(Message)
-        .filter(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at)
-        .all()
-    )
-
-    return messages
+    return db.query(Message).filter(
+        Message.conversation_id == conversation_id
+    ).order_by(Message.created_at).all()
 
 
-# Send message
+# SEND MESSAGE
 @app.post("/api/conversations/{conversation_id}/messages")
 def send_message(
     conversation_id: int,
     request: MessageRequest,
     db: Session = Depends(get_db),
 ):
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
-        .first()
-    )
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
 
     if not conversation:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found",
-        )
+        raise HTTPException(404, "Conversation not found")
 
     user_message = Message(
         conversation_id=conversation_id,
         sender="customer",
-        content=request.message,
+        text=request.message,
         created_at=now(),
     )
 
@@ -286,36 +283,38 @@ def send_message(
     }
 
 
-# Human takeover
+# HUMAN TAKEOVER
 @app.post("/api/conversations/{conversation_id}/takeover")
 def human_takeover(
     conversation_id: int,
     request: TakeoverRequest,
     db: Session = Depends(get_db),
 ):
-    conversation = (
-        db.query(Conversation)
-        .filter(Conversation.id == conversation_id)
-        .first()
-    )
+    conversation = db.query(Conversation).filter(
+        Conversation.id == conversation_id
+    ).first()
 
     if not conversation:
-        raise HTTPException(
-            status_code=404,
-            detail="Conversation not found",
+        raise HTTPException(404, "Conversation not found")
+
+    conversation.state = "human"
+
+    shipment = db.query(Shipment).filter(
+        Shipment.awb == conversation.shipment_awb
+    ).first()
+
+    if shipment:
+        shipment.human_takeover = True
+
+        db.add(
+            TimelineEvent(
+                shipment_awb=shipment.awb,
+                event_type="human_takeover",
+                description=request.reason,
+                created_at=now(),
+            )
         )
 
-    if hasattr(conversation, "status"):
-        conversation.status = "human"
-
-    event = TimelineEvent(
-        shipment_id=conversation.shipment_id,
-        event_type="human_takeover",
-        description=request.reason,
-        created_at=now(),
-    )
-
-    db.add(event)
     db.commit()
 
     return {
@@ -324,24 +323,19 @@ def human_takeover(
     }
 
 
-# Reminder
+# REMINDER
 @app.post("/api/shipments/{awb}/reminder")
 def send_reminder(
     awb: str,
     request: ReminderRequest,
     db: Session = Depends(get_db),
 ):
-    shipment = (
-        db.query(Shipment)
-        .filter(Shipment.awb == awb)
-        .first()
-    )
+    shipment = db.query(Shipment).filter(
+        Shipment.awb == awb
+    ).first()
 
     if not shipment:
-        raise HTTPException(
-            status_code=404,
-            detail="Shipment not found",
-        )
+        raise HTTPException(404, "Shipment not found")
 
     return {
         "message": "Reminder request received",
@@ -350,7 +344,7 @@ def send_reminder(
     }
 
 
-# Demo seed endpoint
+# DEMO SEED
 @app.post("/api/demo/seed")
 def demo_seed(db: Session = Depends(get_db)):
     init_db()
@@ -358,4 +352,5 @@ def demo_seed(db: Session = Depends(get_db)):
     return {
         "message": "Database initialization completed",
         "shipments": db.query(Shipment).count(),
+        "conversations": db.query(Conversation).count(),
     }
