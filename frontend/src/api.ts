@@ -1,8 +1,10 @@
 
-const BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+const BASE = (
+  "https://dellivery-ndr-backend.onrender.com"
+).replace(/\/+$/, "");
 
 async function req(path: string, init?: RequestInit) {
-  const response = await fetch(BASE + path, {
+  const response = await fetch(`${BASE}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
