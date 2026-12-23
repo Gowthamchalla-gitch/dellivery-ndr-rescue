@@ -1,23 +1,26 @@
 
-const BASE = (
-  "https://dellivery-ndr-backend.onrender.com"
-).replace(/\/+$/, "");
+const BASE = "https://dellivery-ndr-backend.onrender.com".replace(/\/+$/, "");
 
-async function req(path: string, init?: RequestInit) {
-  const response = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {})
+async function req(path: string, init: RequestInit = {}) {
+  try {
+    const response = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...init.headers,
+      },
+    });
+
+    if (!response.ok) {
+      const error = await response.text();
+      throw new Error(error || `HTTP ${response.status}`);
     }
-  });
 
-  if (!response.ok) {
-    const error = await response.text();
-    throw new Error(error || `HTTP ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    console.error("API request failed:", path, error);
+    throw error;
   }
-
-  return response.json();
 }
 
 export const api = {
@@ -34,7 +37,7 @@ export const api = {
 
   start: (awb: string) =>
     req(`/api/conversations/${encodeURIComponent(awb)}/start`, {
-      method: "POST"
+      method: "POST",
     }),
 
   conversations: () =>
@@ -46,14 +49,17 @@ export const api = {
   send: (id: number, text: string) =>
     req(`/api/conversations/${id}/messages`, {
       method: "POST",
-      body: JSON.stringify({ text })
+      body: JSON.stringify({ message: text }),
     }),
 
   takeover: (awb: string) =>
     req(`/api/shipments/${encodeURIComponent(awb)}/takeover`, {
-      method: "POST"
+      method: "POST",
+      body: JSON.stringify({
+        reason: "Human agent takeover",
+      }),
     }),
 
   detail: (awb: string) =>
-    req(`/api/shipments/${encodeURIComponent(awb)}`)
+    req(`/api/shipments/${encodeURIComponent(awb)}`),
 };
