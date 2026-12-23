@@ -1,5 +1,5 @@
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -14,667 +14,348 @@ from .db import (
     Conversation,
     Message,
     TimelineEvent,
-    now
+    now,
 )
-from .tms import TMSClient
-from .agent import start_conversation, handle_message, TEMPLATES
 
+app = FastAPI(
+    title="Dellivery NDR Rescue API",
+    version="1.0.0",
+)
 
-app = FastAPI(title=settings.app_name, version="1.0.0")
-
-
-# =====================================================
-# CORS CONFIGURATION - FIXED
-# =====================================================
-
-configured_origins = [
-    x.strip()
-    for x in settings.cors_origins.split(",")
-    if x.strip()
-]
-
-local_origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
-
-allowed_origins = list(set(configured_origins + local_origins))
-
+# CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_origin_regex=r"https?://.*",
+    allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+# Startup
 @app.on_event("startup")
 def startup():
     init_db()
 
 
-# =====================================================
-# REQUEST MODELS
-# =====================================================
-
-class MessageIn(BaseModel):
-    text: str
+# Request models
+class MessageRequest(BaseModel):
+    message: str
 
 
-class EvalStart(BaseModel):
-    awb: str
-    tms_api_key: str
+class TakeoverRequest(BaseModel):
+    reason: str = "Human agent takeover"
 
 
-class EvalMessage(BaseModel):
-    text: str
+class ReminderRequest(BaseModel):
+    message: str = "Please confirm your delivery availability."
 
 
-class TenantSync(BaseModel):
-    status: str = "open"
-
-
-# =====================================================
-# HELPERS
-# =====================================================
-
-def shipment_dict(s):
+# Health check
+@app.get("/")
+def root():
     return {
-        "awb": s.awb,
-        "customer": s.customer_name,
-        "city": s.city,
-        "pincode": s.pincode,
-        "reason": s.reason,
-        "language": s.language,
-        "status": s.status,
-        "outcome": s.outcome,
-        "contacted": s.contacted,
-        "rescued": s.rescued,
-        "human_takeover": s.human_takeover,
-        "created_at": s.created_at.isoformat() if s.created_at else None
+        "message": "Dellivery NDR Rescue API is running",
+        "status": "healthy",
     }
 
-
-def get_tms():
-    return TMSClient()
-
-
-# =====================================================
-# HEALTH CHECK
-# =====================================================
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "app": settings.app_name
-    }
+    return {"status": "healthy"}
 
 
-# =====================================================
-# DEMO DATA
-# =====================================================
-
-@app.post("/api/demo/seed")
-def seed_demo_data(db: Session = Depends(get_db)):
-
-    existing = db.query(Shipment).count()
-
-    if existing > 0:
-        return {
-            "created": 0,
-            "message": f"{existing} shipments already exist."
-        }
-
-    demo_shipments = [
-        Shipment(
-            awb="DEMO10001",
-            customer_name="Rahul Sharma",
-            city="Hyderabad",
-            pincode="500001",
-            reason="customer_unavailable",
-            language="English",
-            status="open",
-            outcome="pending"
-        ),
-        Shipment(
-            awb="DEMO10002",
-            customer_name="Priya Reddy",
-            city="Bengaluru",
-            pincode="560001",
-            reason="unreachable",
-            language="Hinglish",
-            status="open",
-            outcome="pending"
-        ),
-        Shipment(
-            awb="DEMO10003",
-            customer_name="Arun Kumar",
-            city="Chennai",
-            pincode="600001",
-            reason="wrong_address",
-            language="Tamil",
-            status="open",
-            outcome="pending"
-        ),
-        Shipment(
-            awb="DEMO10004",
-            customer_name="Sneha Patel",
-            city="Mumbai",
-            pincode="400001",
-            reason="customer_unavailable",
-            language="Hindi",
-            status="open",
-            outcome="pending"
-        ),
-        Shipment(
-            awb="DEMO10005",
-            customer_name="Kiran Rao",
-            city="Vijayawada",
-            pincode="520001",
-            reason="unreachable",
-            language="English",
-            status="open",
-            outcome="pending"
-        )
-    ]
-
-    db.add_all(demo_shipments)
-    db.commit()
-
-    return {
-        "created": len(demo_shipments),
-        "message": "5 demo shipments created successfully."
-    }
-
-
-# =====================================================
-# TMS SYNCHRONIZATION
-# =====================================================
-
-@app.post("/api/sync")
-async def sync_tms(status: str = "open", db: Session = Depends(get_db)):
-
-    tms = get_tms()
-
-    try:
-        rows = await tms.all_ndrs(status=status)
-        count = 0
-
-        for row in rows:
-
-            awb = (
-                row.get("awb")
-                or row.get("tracking_number")
-                or row.get("shipment_awb")
-            )
-
-            if not awb:
-                continue
-
-            s = db.query(Shipment).filter_by(awb=str(awb)).first()
-
-            if not s:
-                s = Shipment(awb=str(awb))
-                db.add(s)
-
-            s.customer_name = (
-                row.get("customer_name")
-                or row.get("customer")
-                or s.customer_name
-            )
-
-            s.city = row.get("city") or s.city
-            s.pincode = str(row.get("pincode") or s.pincode)
-            s.reason = row.get("reason_code") or row.get("reason") or s.reason
-            s.language = row.get("language") or s.language
-            s.status = "open"
-
-            db.commit()
-            count += 1
-
-            db.add(
-                TimelineEvent(
-                    shipment_awb=s.awb,
-                    event_type="ndr_synced",
-                    description="NDR event synchronized from TMS"
-                )
-            )
-            db.commit()
-
-        return {
-            "synced": count,
-            "message": "TMS sync completed"
-        }
-
-    finally:
-        await tms.close()
-
-
-# =====================================================
-# DASHBOARD
-# =====================================================
-
+# Dashboard
 @app.get("/api/dashboard")
 def dashboard(db: Session = Depends(get_db)):
-
     all_s = db.query(Shipment).all()
 
     total = len(all_s)
-    rescued = sum(1 for s in all_s if s.rescued)
-    contacted = sum(1 for s in all_s if s.contacted)
+
+    rescued = sum(
+        1 for s in all_s
+        if s.rescued or s.outcome == "rescued"
+    )
+
+    pending = sum(
+        1 for s in all_s
+        if s.outcome == "pending"
+    )
+
+    rto = sum(
+        1 for s in all_s
+        if s.outcome in ("rto", "rto_confirmed")
+        or s.status in ("rto", "rto_confirmed")
+    )
+
+    contacted = sum(
+        1 for s in all_s
+        if s.contacted
+    )
+
     resolved = sum(
         1 for s in all_s
-        if s.outcome not in ("pending", "")
+        if s.status == "resolved"
     )
 
     return {
         "total_shipments": total,
         "rescued": rescued,
-        "pending": sum(1 for s in all_s if s.outcome == "pending"),
-        "rto": sum(1 for s in all_s if s.outcome == "rto_confirmed"),
+        "pending": pending,
+        "rto": rto,
         "contacted": contacted,
         "resolved": resolved,
-        "rescue_rate": round(rescued / total * 100, 1) if total else 0,
-        "time_to_resolve_minutes": 0
+        "rescue_rate": round(
+            rescued / total * 100, 1
+        ) if total else 0,
+        "time_to_resolve_minutes": 0,
     }
 
 
-# =====================================================
-# SHIPMENTS
-# =====================================================
-
+# Shipments
 @app.get("/api/shipments")
-def shipments(
-    status: str | None = None,
-    reason: str | None = None,
-    q: str | None = None,
-    db: Session = Depends(get_db)
-):
-
-    query = db.query(Shipment)
-
-    if status:
-        query = query.filter(Shipment.status == status)
-
-    if reason:
-        query = query.filter(Shipment.reason == reason)
-
-    if q:
-        query = query.filter(Shipment.awb.ilike(f"%{q}%"))
-
-    return [
-        shipment_dict(s)
-        for s in query.order_by(
-            desc(Shipment.created_at)
-        ).limit(500).all()
-    ]
-
-
-@app.get("/api/shipments/{awb}")
-def shipment_detail(awb: str, db: Session = Depends(get_db)):
-
-    s = db.query(Shipment).filter_by(awb=awb).first()
-
-    if not s:
-        raise HTTPException(404, "Shipment not found")
-
-    events = (
-        db.query(TimelineEvent)
-        .filter_by(shipment_awb=awb)
-        .order_by(TimelineEvent.created_at)
+def get_shipments(db: Session = Depends(get_db)):
+    shipments = (
+        db.query(Shipment)
+        .order_by(desc(Shipment.created_at))
         .all()
     )
 
+    return shipments
+
+
+@app.get("/api/shipments/{awb}")
+def get_shipment(awb: str, db: Session = Depends(get_db)):
+    shipment = (
+        db.query(Shipment)
+        .filter(Shipment.awb == awb)
+        .first()
+    )
+
+    if not shipment:
+        raise HTTPException(
+            status_code=404,
+            detail="Shipment not found",
+        )
+
+    return shipment
+
+
+# AI prediction
+@app.post("/api/ai/predict")
+def ai_predict(payload: dict, db: Session = Depends(get_db)):
+    awb = payload.get("awb")
+
+    shipment = None
+
+    if awb:
+        shipment = (
+            db.query(Shipment)
+            .filter(Shipment.awb == awb)
+            .first()
+        )
+
+    if not shipment:
+        reason = payload.get("reason", "customer_unavailable")
+        attempts = payload.get("attempts", 1)
+    else:
+        reason = shipment.ndr_reason
+        attempts = shipment.attempts or 1
+
+    if reason == "customer_unavailable":
+        recommendation = "Contact customer and confirm delivery availability."
+    elif reason == "address_issue":
+        recommendation = "Ask customer to share the correct delivery address."
+    elif reason == "delivery_rescheduled":
+        recommendation = "Confirm the preferred delivery date and time."
+    else:
+        recommendation = "Contact the customer to resolve the delivery issue."
+
     return {
-        "shipment": shipment_dict(s),
-        "timeline": [
-            {
-                "type": e.event_type,
-                "description": e.description,
-                "at": e.created_at.isoformat()
-            }
-            for e in events
-        ]
+        "awb": awb,
+        "reason": reason,
+        "attempts": attempts,
+        "prediction": recommendation,
+        "recommended_action": recommendation,
     }
 
 
-# =====================================================
-# START CONVERSATION
-# =====================================================
-
-@app.post("/api/conversations/{awb}/start")
-async def start(awb: str, db: Session = Depends(get_db)):
-
-    s = db.query(Shipment).filter_by(awb=awb).first()
-
-    if not s:
-        raise HTTPException(404, "Shipment not found")
-
-    tms = get_tms()
-
-    try:
-        conv, msgs = await start_conversation(db, s, tms)
-
-        return {
-            "conversation_id": conv.id,
-            "messages": [
-                {"text": m.text}
-                for m in msgs
-            ]
-        }
-
-    finally:
-        await tms.close()
-
-
-# =====================================================
-# CONVERSATION LIST
-# =====================================================
-
+# Conversations
 @app.get("/api/conversations")
-def conversations(db: Session = Depends(get_db)):
-
-    rows = (
+def get_conversations(db: Session = Depends(get_db)):
+    conversations = (
         db.query(Conversation)
         .order_by(desc(Conversation.created_at))
         .all()
     )
 
-    return [
-        {
-            "id": c.id,
-            "awb": c.shipment_awb,
-            "language": c.language,
-            "active": c.active,
-            "state": c.state,
-            "messages": db.query(Message)
-                .filter_by(conversation_id=c.id)
-                .count()
-        }
-        for c in rows
-    ]
+    return conversations
 
-
-# =====================================================
-# CONVERSATION DETAILS
-# =====================================================
 
 @app.get("/api/conversations/{conversation_id}")
-def conversation_detail(
+def get_conversation(
     conversation_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
+    )
 
-    c = db.query(Conversation).filter_by(
-        id=conversation_id
-    ).first()
+    if not conversation:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
 
-    if not c:
-        raise HTTPException(404, "Conversation not found")
-
-    msgs = (
+    messages = (
         db.query(Message)
-        .filter_by(conversation_id=c.id)
+        .filter(Message.conversation_id == conversation_id)
         .order_by(Message.created_at)
         .all()
     )
 
     return {
-        "id": c.id,
-        "awb": c.shipment_awb,
-        "language": c.language,
-        "active": c.active,
-        "messages": [
-            {
-                "sender": m.sender,
-                "text": m.text,
-                "at": m.created_at.isoformat()
-            }
-            for m in msgs
-        ]
+        "conversation": conversation,
+        "messages": messages,
     }
 
 
-# =====================================================
-# SEND MESSAGE
-# =====================================================
-
-@app.post("/api/conversations/{conversation_id}/messages")
-async def message(
+# Conversation messages
+@app.get("/api/conversations/{conversation_id}/messages")
+def get_messages(
     conversation_id: int,
-    body: MessageIn,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-
-    if not body.text.strip():
-        raise HTTPException(400, "Message cannot be empty")
-
-    c = db.query(Conversation).filter_by(
-        id=conversation_id
-    ).first()
-
-    if not c:
-        raise HTTPException(404, "Conversation not found")
-
-    tms = get_tms()
-
-    try:
-        replies = await handle_message(
-            db,
-            c,
-            body.text,
-            tms
-        )
-
-        return {
-            "messages": [
-                {"text": x}
-                for x in replies
-            ]
-        }
-
-    finally:
-        await tms.close()
-
-
-# =====================================================
-# HUMAN TAKEOVER
-# =====================================================
-
-@app.post("/api/shipments/{awb}/takeover")
-def takeover(awb: str, db: Session = Depends(get_db)):
-
-    s = db.query(Shipment).filter_by(awb=awb).first()
-
-    if not s:
-        raise HTTPException(404, "Shipment not found")
-
-    s.human_takeover = True
-    db.commit()
-
-    db.add(
-        TimelineEvent(
-            shipment_awb=awb,
-            event_type="human_takeover",
-            description="Operations agent took over conversation"
-        )
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
     )
 
+    if not conversation:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
+
+    messages = (
+        db.query(Message)
+        .filter(Message.conversation_id == conversation_id)
+        .order_by(Message.created_at)
+        .all()
+    )
+
+    return messages
+
+
+# Send message
+@app.post("/api/conversations/{conversation_id}/messages")
+def send_message(
+    conversation_id: int,
+    request: MessageRequest,
+    db: Session = Depends(get_db),
+):
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
+    )
+
+    if not conversation:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
+        )
+
+    user_message = Message(
+        conversation_id=conversation_id,
+        sender="customer",
+        content=request.message,
+        created_at=now(),
+    )
+
+    db.add(user_message)
     db.commit()
+    db.refresh(user_message)
 
     return {
-        "ok": True,
-        "human_takeover": True
+        "message": "Message sent successfully",
+        "data": user_message,
     }
 
 
-# =====================================================
-# REMINDERS
-# =====================================================
-
-@app.post("/api/reminders/run")
-def reminders(db: Session = Depends(get_db)):
-
-    cutoff = now() - timedelta(
-        minutes=settings.reminder_delay_minutes
+# Human takeover
+@app.post("/api/conversations/{conversation_id}/takeover")
+def human_takeover(
+    conversation_id: int,
+    request: TakeoverRequest,
+    db: Session = Depends(get_db),
+):
+    conversation = (
+        db.query(Conversation)
+        .filter(Conversation.id == conversation_id)
+        .first()
     )
 
-    rows = db.query(Conversation).filter(
-        Conversation.active == True,
-        Conversation.reminder_sent == False,
-        Conversation.last_customer_at < cutoff
-    ).all()
-
-    sent = []
-
-    for c in rows:
-
-        lang = (
-            c.language
-            if c.language in TEMPLATES
-            else "English"
+    if not conversation:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found",
         )
 
-        db.add(
-            Message(
-                conversation_id=c.id,
-                sender="agent",
-                text=TEMPLATES[lang]["reminder"]
-            )
-        )
+    if hasattr(conversation, "status"):
+        conversation.status = "human"
 
-        c.reminder_sent = True
-        db.commit()
+    event = TimelineEvent(
+        shipment_id=conversation.shipment_id,
+        event_type="human_takeover",
+        description=request.reason,
+        created_at=now(),
+    )
 
-        sent.append(c.id)
-
-        db.add(
-            TimelineEvent(
-                shipment_awb=c.shipment_awb,
-                event_type="reminder_sent",
-                description="One delivery recovery reminder sent"
-            )
-        )
-
-        db.commit()
+    db.add(event)
+    db.commit()
 
     return {
-        "reminders_sent": len(sent),
-        "conversation_ids": sent
+        "message": "Human takeover activated",
+        "conversation_id": conversation_id,
     }
 
 
-# =====================================================
-# EVALUATION ENDPOINTS
-# =====================================================
+# Reminder
+@app.post("/api/shipments/{awb}/reminder")
+def send_reminder(
+    awb: str,
+    request: ReminderRequest,
+    db: Session = Depends(get_db),
+):
+    shipment = (
+        db.query(Shipment)
+        .filter(Shipment.awb == awb)
+        .first()
+    )
 
-if settings.enable_eval_endpoints:
+    if not shipment:
+        raise HTTPException(
+            status_code=404,
+            detail="Shipment not found",
+        )
 
-    @app.post("/api/eval/conversations")
-    async def eval_start(
-        body: EvalStart,
-        db: Session = Depends(get_db)
-    ):
-
-        tms = TMSClient(body.tms_api_key)
-
-        try:
-            data = await tms.shipment(body.awb)
-            ndr = data.get("ndr", data)
-
-            s = db.query(Shipment).filter_by(
-                awb=body.awb
-            ).first()
-
-            if not s:
-                s = Shipment(awb=body.awb)
-                db.add(s)
-
-            s.customer_name = (
-                ndr.get("customer_name")
-                or data.get("customer_name")
-                or "Customer"
-            )
-
-            s.city = (
-                ndr.get("city")
-                or data.get("city")
-                or ""
-            )
-
-            s.pincode = str(
-                ndr.get("pincode")
-                or data.get("pincode")
-                or ""
-            )
-
-            s.reason = (
-                ndr.get("reason_code")
-                or ndr.get("reason")
-                or data.get("reason_code")
-                or "unreachable"
-            )
-
-            s.language = (
-                ndr.get("language")
-                or data.get("language")
-                or "English"
-            )
-
-            db.commit()
-
-            conv, msgs = await start_conversation(
-                db, s, tms
-            )
-
-            conv.tms_api_key = body.tms_api_key
-            db.commit()
-
-            return {
-                "conversation_id": conv.id,
-                "messages": [
-                    {"text": m.text}
-                    for m in msgs
-                ]
-            }
-
-        finally:
-            await tms.close()
+    return {
+        "message": "Reminder request received",
+        "awb": awb,
+        "reminder": request.message,
+    }
 
 
-    @app.post("/api/eval/conversations/{conversation_id}/messages")
-    async def eval_message(
-        conversation_id: int,
-        body: EvalMessage,
-        db: Session = Depends(get_db)
-    ):
+# Demo seed endpoint
+@app.post("/api/demo/seed")
+def demo_seed(db: Session = Depends(get_db)):
+    init_db()
 
-        c = db.query(Conversation).filter_by(
-            id=conversation_id
-        ).first()
-
-        if not c:
-            raise HTTPException(404, "Conversation not found")
-
-        tms = TMSClient(c.tms_api_key or None)
-
-        try:
-            replies = await handle_message(
-                db,
-                c,
-                body.text,
-                tms
-            )
-
-            return {
-                "messages": [
-                    {"text": x}
-                    for x in replies
-                ]
-            }
-
-        finally:
-            await tms.close()
+    return {
+        "message": "Database initialization completed",
+        "shipments": db.query(Shipment).count(),
+    }
